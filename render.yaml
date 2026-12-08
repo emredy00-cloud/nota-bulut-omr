@@ -1,2 +1,13 @@
-repos:
-  - url: https://github.com/emredy00-cloud/nota-bulut-omr
+services:
+  - type: web
+    name: nota-bulut-omr-1
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: bash start.sh
+    healthCheckPath: /health
+    envVars:
+      - key: OMR_API_KEY
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
