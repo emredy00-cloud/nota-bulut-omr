@@ -14,14 +14,16 @@ için dönüşüm tek sayfalık PDF'lerle test edilmelidir.
 """
 
 import os
-import subprocess
 import tempfile
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import fitz
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 MAX_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 OMR_API_KEY = os.environ.get("OMR_API_KEY", "")
+AUTH_SCHEME = HTTPBearer(auto_error=False)
 
 app = FastAPI(title="OMR Servisi", version="1.0.0")
 
@@ -36,17 +38,13 @@ app.add_middleware(
 
 
 def _rasterize_pdf(pdf_path: str, out_dir: str, dpi: int = 200) -> list[str]:
-    subprocess.run(
-        ["pdftoppm", "-png", "-r", str(dpi), pdf_path, os.path.join(out_dir, "page")],
-        check=True,
-        capture_output=True,
-        timeout=120,
-    )
-    pages = sorted(
-        os.path.join(out_dir, name)
-        for name in os.listdir(out_dir)
-        if name.endswith(".png")
-    )
+    pages: list[str] = []
+    with fitz.open(pdf_path) as document:
+        for index, page in enumerate(document):
+            pixmap = page.get_pixmap(dpi=dpi, alpha=False)
+            page_path = os.path.join(out_dir, f"page-{index + 1}.png")
+            pixmap.save(page_path)
+            pages.append(page_path)
     if not pages:
         raise RuntimeError("PDF'te sayfa bulunamadı.")
     return pages
@@ -89,8 +87,15 @@ def health():
     return {"status": "ok"}
 
 
+def require_api_key(
+    credentials: HTTPAuthorizationCredentials | None = Depends(AUTH_SCHEME),
+) -> None:
+    if OMR_API_KEY and (credentials is None or credentials.credentials != OMR_API_KEY):
+        raise HTTPException(status_code=401, detail="Geçersiz veya eksik API anahtarı.")
+
+
 @app.post("/convert")
-async def convert(file: UploadFile = File(...)):
+async def convert(file: UploadFile = File(...), _: None = Depends(require_api_key)): 
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Lütfen bir PDF dosyası yükleyin.")
     data = await file.read()
@@ -104,7 +109,7 @@ async def convert(file: UploadFile = File(...)):
         tmp_path = tmp.name
     try:
         musicxml = convert_pdf_to_musicxml(tmp_path)
-    except subprocess.TimeoutExpired:
+    except TimeoutError:
         raise HTTPException(status_code=504, detail="Dönüşüm zaman aşımına uğradı.") from None
     except RuntimeError as err:
         raise HTTPException(status_code=500, detail=str(err)) from err
