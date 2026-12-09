@@ -14,6 +14,7 @@ için dönüşüm tek sayfalık PDF'lerle test edilmelidir.
 """
 
 import os
+import subprocess
 import tempfile
 
 import fitz
