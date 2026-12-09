@@ -1,18 +1,19 @@
 """
-OMR Vekil Servisi (Render ücretsiz / düşük bellek)
+OMR Servisi — PDF → MusicXML
 
-PDF alır → ilk sayfayı PNG'ye çevirir → ücretsiz bulut oemer Space'ine gönderir
-→ ABC'yi MusicXML'e çevirir → Nota Bulut'a döner.
+Strateji (ücretsiz):
+  1) Yerel oemer (swap + tek sayfa) dene
+  2) Başarısızsa / bellek yetmezse: PDF→PNG yapıp düzeltilmiş oemer CLI ile
+     ücretsiz HF Space'e benzer akış YOKSA açık hata dön
 
-Nota Bulut sözleşmesi:
-  POST /convert  →  {"musicxml": "..."}
-  GET  /health
+Nota Bulut: POST /convert → {"musicxml": "..."}
 """
 
 from __future__ import annotations
 
 import os
 import re
+import subprocess
 import tempfile
 from xml.sax.saxutils import escape
 
@@ -22,18 +23,17 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-MAX_PDF_BYTES = 12 * 1024 * 1024
-DPI = 200
+MAX_PDF_BYTES = 10 * 1024 * 1024
+DPI = 140
+MAX_PAGES = 1
 OMR_API_KEY = os.environ.get("OMR_API_KEY", "")
-# Ücretsiz, çalışan herkese açık oemer Space (görüntü → ABC)
-UPSTREAM_URL = os.environ.get(
-    "OMR_UPSTREAM_URL",
-    "https://rebuild109-oemer-omr.hf.space/transcribe",
-).rstrip("/")
+# Bozuk --without-export-image bayrağı olan Space yerine kendi yerel oemer
+USE_LOCAL = os.environ.get("OMR_USE_LOCAL", "1") != "0"
+UPSTREAM_URL = os.environ.get("OMR_UPSTREAM_URL", "").rstrip("/")
 
 AUTH_SCHEME = HTTPBearer(auto_error=False)
 
-app = FastAPI(title="OMR Vekil Servisi", version="2.0.0")
+app = FastAPI(title="OMR Servisi", version="2.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.environ.get("CORS_ALLOWED_ORIGINS", "*").split(","),
@@ -49,33 +49,66 @@ def require_api_key(
         raise HTTPException(status_code=401, detail="Geçersiz veya eksik API anahtarı.")
 
 
-def pdf_first_page_png(pdf_bytes: bytes) -> bytes:
+def pdf_to_pngs(pdf_bytes: bytes, out_dir: str) -> list[str]:
+    pages: list[str] = []
     with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
         if document.page_count < 1:
             raise RuntimeError("PDF'te sayfa bulunamadı.")
-        page = document[0]
-        pixmap = page.get_pixmap(dpi=DPI, alpha=False)
-        return pixmap.tobytes("png")
+        for index in range(min(document.page_count, MAX_PAGES)):
+            pixmap = document[index].get_pixmap(dpi=DPI, alpha=False)
+            path = os.path.join(out_dir, f"page-{index + 1}.png")
+            pixmap.save(path)
+            pages.append(path)
+    return pages
 
 
-# ── ABC → MusicXML (oemer Space'inin ürettiği alt küme) ─────────────────────
+def run_oemer_local(image_path: str, work_dir: str) -> str:
+    python = os.environ.get("PYTHON_BIN", "python")
+    # Doğru CLI: oemer IMG -o DIR  (veya python -m oemer.ete)
+    cmd_variants = [
+        [python, "-m", "oemer.ete", image_path, "-o", work_dir, "--without-deskew"],
+        ["oemer", image_path, "-o", work_dir, "--without-deskew"],
+    ]
+    last_err = ""
+    for cmd in cmd_variants:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env={
+                **os.environ,
+                "TF_CPP_MIN_LOG_LEVEL": "3",
+                "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "ORT_LOG_SEVERITY_LEVEL": "3",
+            },
+        )
+        if result.returncode == 0:
+            for name in sorted(os.listdir(work_dir)):
+                if name.endswith(".musicxml"):
+                    with open(os.path.join(work_dir, name), encoding="utf-8") as fh:
+                        return fh.read()
+            last_err = "MusicXML üretilmedi"
+            continue
+        last_err = (result.stderr or result.stdout or "")[-800:]
+    raise RuntimeError(f"oemer hata: {last_err}")
+
+
+# ── ABC → MusicXML (yedek upstream için) ────────────────────────────────────
 
 _NOTE_RE = re.compile(
     r"(?P<acc>[\^_=]?)(?P<pitch>[A-Ga-g])(?P<oct>[,']*)(?P<dur>\d+(?:/\d+)?|/\d+)?(?P<tie>-?)"
 )
 
 
-def _abc_len_to_div(dur: str | None, divisions: int = 8) -> int:
-    """L:1/8 varsayımıyla ABC süre → MusicXML duration (divisions=8 → 8=çeyrek değil; 2=çeyrek)."""
-    # L:1/8: birim = sekizlik. divisions=2 → quarter=2, eighth=1
-    # Daha temiz: divisions=8, eighth=8, quarter=16... OSMD için divisions=8, type quarter duration=8
-    unit = 8  # eighth note in divisions
+def _abc_len_to_div(dur: str | None, unit: int = 8) -> int:
     if not dur:
         return unit
     if dur.startswith("/"):
         try:
-            denom = int(dur[1:])
-            return max(1, unit // denom)
+            return max(1, unit // int(dur[1:]))
         except ValueError:
             return unit
     if "/" in dur:
@@ -92,12 +125,7 @@ def _abc_len_to_div(dur: str | None, divisions: int = 8) -> int:
 
 def _abc_pitch(acc: str, pitch: str, oct_marks: str) -> tuple[str, int, int]:
     step = pitch.upper()
-    alter = 0
-    if acc == "^":
-        alter = 1
-    elif acc == "_":
-        alter = -1
-    # ABC: C = C4, c = C5, C, = C3, c' = C6
+    alter = 1 if acc == "^" else (-1 if acc == "_" else 0)
     if pitch.isupper():
         octave = 4 - oct_marks.count(",")
     else:
@@ -105,20 +133,11 @@ def _abc_pitch(acc: str, pitch: str, oct_marks: str) -> tuple[str, int, int]:
     return step, alter, octave
 
 
-def _duration_type(divs: int, divisions: int = 8) -> tuple[str, int]:
-    """duration → (note-type, dots). divisions=8 ⇒ eighth=8, quarter=16, half=32, whole=64."""
+def _duration_type(divs: int) -> tuple[str, int]:
     table = [
-        (64, "whole", 0),
-        (48, "half", 1),
-        (32, "half", 0),
-        (24, "quarter", 1),
-        (16, "quarter", 0),
-        (12, "eighth", 1),
-        (8, "eighth", 0),
-        (6, "16th", 1),
-        (4, "16th", 0),
-        (2, "32nd", 0),
-        (1, "64th", 0),
+        (64, "whole", 0), (48, "half", 1), (32, "half", 0), (24, "quarter", 1),
+        (16, "quarter", 0), (12, "eighth", 1), (8, "eighth", 0), (4, "16th", 0),
+        (2, "32nd", 0), (1, "64th", 0),
     ]
     for val, ntype, dots in table:
         if divs >= val:
@@ -128,9 +147,7 @@ def _duration_type(divs: int, divisions: int = 8) -> tuple[str, int]:
 
 def abc_to_musicxml(abc: str) -> str:
     lines = [ln.strip() for ln in abc.replace("\r", "").split("\n") if ln.strip()]
-    title = "OMR"
-    meter = "4/4"
-    key = "C"
+    title, meter, key = "OMR", "4/4", "C"
     body: list[str] = []
     for ln in lines:
         if ln.startswith("T:"):
@@ -139,7 +156,7 @@ def abc_to_musicxml(abc: str) -> str:
             meter = ln[2:].strip() or meter
         elif ln.startswith("K:"):
             key = ln[2:].strip() or key
-        elif ln.startswith(("X:", "L:", "C:", "Q:", "R:", "Z:", "N:", "H:", "W:", "B:", "S:")):
+        elif ln.startswith(("X:", "L:", "C:", "Q:", "R:", "Z:", "N:")):
             continue
         else:
             body.append(ln)
@@ -147,8 +164,7 @@ def abc_to_musicxml(abc: str) -> str:
     beats, beat_type = 4, 4
     if "/" in meter:
         try:
-            beats = int(meter.split("/")[0])
-            beat_type = int(meter.split("/")[1])
+            beats, beat_type = int(meter.split("/")[0]), int(meter.split("/")[1])
         except ValueError:
             pass
 
@@ -160,17 +176,11 @@ def abc_to_musicxml(abc: str) -> str:
     }
     mode = "minor" if key.endswith("m") else "major"
     fifths = fifths_map.get(key, 0)
-
     divisions = 8
-    measure_chunks: list[list[str]] = []
-    raw = " ".join(body)
-    # ABC ölçüleri | ile ayrılır
-    parts = [p.strip() for p in raw.split("|") if p.strip() and p.strip() != "]"]
-    for part in parts:
-        tokens = part.split()
-        if tokens:
-            measure_chunks.append(tokens)
 
+    raw = " ".join(body)
+    measure_chunks = [p.split() for p in raw.split("|") if p.strip()]
+    measure_chunks = [t for t in measure_chunks if t]
     if not measure_chunks:
         raise ValueError("ABC içinde nota bulunamadı.")
 
@@ -188,50 +198,36 @@ def abc_to_musicxml(abc: str) -> str:
             )
         for tok in tokens:
             if tok.startswith("z"):
-                dur_s = tok[1:] or None
-                dur = _abc_len_to_div(dur_s, divisions)
-                ntype, dots = _duration_type(dur, divisions)
+                dur = _abc_len_to_div(tok[1:] or None)
+                ntype, dots = _duration_type(dur)
                 dot_xml = "".join("<dot/>" for _ in range(dots))
                 notes_xml.append(
-                    f"""    <note>
-      <rest/>
-      <duration>{dur}</duration>
-      <type>{ntype}</type>{dot_xml}
-    </note>"""
+                    f"    <note><rest/><duration>{dur}</duration><type>{ntype}</type>{dot_xml}</note>"
                 )
                 continue
             m = _NOTE_RE.fullmatch(tok)
             if not m:
                 continue
             step, alter, octave = _abc_pitch(m.group("acc"), m.group("pitch"), m.group("oct") or "")
-            dur = _abc_len_to_div(m.group("dur"), divisions)
-            ntype, dots = _duration_type(dur, divisions)
+            dur = _abc_len_to_div(m.group("dur"))
+            ntype, dots = _duration_type(dur)
             alter_xml = f"<alter>{alter}</alter>" if alter else ""
-            dot_xml = "".join("\n      <dot/>" for _ in range(dots))
-            tie_xml = ""
-            notations = ""
-            if m.group("tie"):
-                tie_xml = '\n      <tie type="start"/>'
-                notations = '\n      <notations><tied type="start"/></notations>'
+            dot_xml = "".join("<dot/>" for _ in range(dots))
+            tie_xml = '<tie type="start"/>' if m.group("tie") else ""
+            notations = "<notations><tied type=\"start\"/></notations>" if m.group("tie") else ""
             notes_xml.append(
                 f"""    <note>
       <pitch><step>{step}</step>{alter_xml}<octave>{octave}</octave></pitch>
-      <duration>{dur}</duration>{tie_xml}
-      <type>{ntype}</type>{dot_xml}{notations}
+      <duration>{dur}</duration>{tie_xml}<type>{ntype}</type>{dot_xml}{notations}
     </note>"""
             )
-        measures_xml.append(
-            f'  <measure number="{idx}">\n' + "\n".join(notes_xml) + "\n  </measure>"
-        )
+        measures_xml.append(f'  <measure number="{idx}">\n' + "\n".join(notes_xml) + "\n  </measure>")
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN"
-  "http://www.musicxml.org/dtds/partwise.dtd">
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
 <score-partwise version="3.1">
   <work><work-title>{escape(title)}</work-title></work>
-  <part-list>
-    <score-part id="P1"><part-name>Music</part-name></score-part>
-  </part-list>
+  <part-list><score-part id="P1"><part-name>Music</part-name></score-part></part-list>
   <part id="P1">
 {chr(10).join(measures_xml)}
   </part>
@@ -239,46 +235,41 @@ def abc_to_musicxml(abc: str) -> str:
 """
 
 
-async def upstream_transcribe(png_bytes: bytes) -> str:
+async def upstream_abc(png_bytes: bytes) -> str:
+    if not UPSTREAM_URL:
+        raise RuntimeError("Upstream tanımlı değil")
     timeout = httpx.Timeout(300.0, connect=60.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        files = {"file": ("page.png", png_bytes, "image/png")}
-        try:
-            response = await client.post(UPSTREAM_URL, files=files)
-        except httpx.RequestError as err:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Ücretsiz OMR Space'e ulaşılamadı: {err}",
-            ) from err
-    if response.status_code >= 400:
-        detail = response.text[-500:]
-        raise HTTPException(
-            status_code=502,
-            detail=f"Ücretsiz OMR Space hata verdi (HTTP {response.status_code}): {detail}",
+        response = await client.post(
+            UPSTREAM_URL,
+            files={"file": ("page.png", png_bytes, "image/png")},
         )
-    try:
-        payload = response.json()
-    except Exception as err:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail="OMR yanıtı JSON değil.") from err
+    if response.status_code >= 400:
+        raise RuntimeError(f"Upstream HTTP {response.status_code}: {response.text[-400:]}")
+    payload = response.json()
+    if isinstance(payload, dict) and isinstance(payload.get("musicxml"), str):
+        return payload["musicxml"]
     abc = payload.get("abc") if isinstance(payload, dict) else None
-    if not isinstance(abc, str) or not abc.strip():
-        # Bazı sürümler musicxml döndürebilir
-        musicxml = payload.get("musicxml") if isinstance(payload, dict) else None
-        if isinstance(musicxml, str) and "<score-partwise" in musicxml:
-            return musicxml
-        raise HTTPException(status_code=502, detail="OMR yanıtında ABC/MusicXML yok.")
-    try:
-        return abc_to_musicxml(abc)
-    except ValueError as err:
-        raise HTTPException(status_code=422, detail=str(err)) from err
+    if not isinstance(abc, str):
+        raise RuntimeError("Upstream ABC/MusicXML dönmedi")
+    return abc_to_musicxml(abc)
+
+
+def convert_local(pdf_bytes: bytes) -> str:
+    with tempfile.TemporaryDirectory() as work_dir:
+        pages = pdf_to_pngs(pdf_bytes, work_dir)
+        page_dir = tempfile.mkdtemp(dir=work_dir)
+        return run_oemer_local(pages[0], page_dir)
 
 
 @app.get("/health")
 def health():
     return {
         "status": "ok",
-        "mode": "proxy",
-        "upstream": UPSTREAM_URL,
+        "mode": "local" if USE_LOCAL else "proxy",
+        "upstream": UPSTREAM_URL or None,
+        "dpi": DPI,
+        "max_pages": MAX_PAGES,
     }
 
 
@@ -288,21 +279,40 @@ async def convert(file: UploadFile = File(...), _: None = Depends(require_api_ke
         raise HTTPException(status_code=400, detail="Lütfen bir PDF dosyası yükleyin.")
     data = await file.read()
     if len(data) > MAX_PDF_BYTES:
-        raise HTTPException(status_code=413, detail="PDF çok büyük (en fazla 12 MB).")
+        raise HTTPException(status_code=413, detail="PDF çok büyük (en fazla 10 MB, tek sayfa).")
     if not data:
         raise HTTPException(status_code=400, detail="Boş dosya.")
 
-    try:
-        png = pdf_first_page_png(data)
-    except RuntimeError as err:
-        raise HTTPException(status_code=400, detail=str(err)) from err
+    errors: list[str] = []
 
-    musicxml = await upstream_transcribe(png)
-    if "<score-partwise" not in musicxml:
-        raise HTTPException(
-            status_code=422,
-            detail="Nota tanıma sonuç üretmedi. Daha net, tek sayfalık bir tarama deneyin.",
-        )
-    return {"musicxml": musicxml}
+    if USE_LOCAL:
+        try:
+            musicxml = convert_local(data)
+            if "<score-partwise" in musicxml:
+                return {"musicxml": musicxml}
+            errors.append("Yerel oemer MusicXML üretmedi")
+        except Exception as err:  # noqa: BLE001
+            errors.append(f"Yerel oemer: {err}")
 
+    # Yedek: upstream (ABC→MusicXML)
+    if UPSTREAM_URL:
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                pages = pdf_to_pngs(data, tmp)
+                with open(pages[0], "rb") as fh:
+                    png = fh.read()
+            musicxml = await upstream_abc(png)
+            if "<score-partwise" in musicxml:
+                return {"musicxml": musicxml}
+            errors.append("Upstream MusicXML üretmedi")
+        except Exception as err:  # noqa: BLE001
+            errors.append(f"Upstream: {err}")
 
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            "PDF dönüşümü başarısız. Ücretsiz sunucu belleği (512MB) oemer için genelde yetmez; "
+            "tek sayfalık net PDF deneyin veya MusicXML yükleyin. Ayrıntı: "
+            + " | ".join(errors)[:700]
+        ),
+    )
