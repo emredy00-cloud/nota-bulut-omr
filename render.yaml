@@ -3,7 +3,7 @@ services:
     name: nota-bulut-omr
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python prefetch_models.py
     startCommand: bash start.sh
     healthCheckPath: /health
     envVars:
