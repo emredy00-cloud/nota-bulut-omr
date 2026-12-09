@@ -3,7 +3,7 @@ services:
     name: nota-bulut-omr
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt && python prefetch_models.py
+    buildCommand: pip install -r requirements.txt
     startCommand: bash start.sh
     healthCheckPath: /health
     envVars:
@@ -13,3 +13,5 @@ services:
         sync: false
       - key: CORS_ALLOWED_ORIGINS
         sync: false
+      - key: OMR_UPSTREAM_URL
+        value: https://rebuild109-oemer-omr.hf.space/transcribe
